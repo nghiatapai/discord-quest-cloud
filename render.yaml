@@ -16,5 +16,19 @@ services:
         sync: false
       - key: AUTO_START
         value: "true"
+      # Tắt auto claim mặc định vì Discord thường yêu cầu CAPTCHA khi nhận Orb.
+      - key: AUTO_CLAIM_ORBS
+        value: "false"
+      - key: CLAIM_CHECK_INTERVAL
+        value: "60"
+      - key: POLL_INTERVAL
+        value: "60"
+      - key: HEARTBEAT_INTERVAL
+        value: "20"
+      # Giãn các lần enroll để giảm khả năng dính 429.
+      - key: ENROLL_DELAY_MIN
+        value: "4"
+      - key: ENROLL_DELAY_MAX
+        value: "7"
       - key: PYTHONUNBUFFERED
         value: "1"
