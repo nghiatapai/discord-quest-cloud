@@ -32,6 +32,23 @@ AUTO_ACCEPT = os.getenv("AUTO_ACCEPT", "true").strip().lower() in {"1", "true", 
 LOG_PROGRESS = os.getenv("LOG_PROGRESS", "true").strip().lower() in {"1", "true", "yes", "on"}
 DEBUG = os.getenv("DEBUG", "true").strip().lower() in {"1", "true", "yes", "on"}
 
+# Chế độ lọc Quest. bot.py truyền QUEST_MODE vào process này.
+# all      = tất cả Quest hỗ trợ
+# orbs     = tất cả Quest có thưởng Orb
+# orb_700  = chỉ Quest có mốc thưởng 700 Orb
+# orb_200  = chỉ Quest có mốc thưởng 200 Orb
+VALID_QUEST_MODES = {"all", "orbs", "orb_700", "orb_200"}
+QUEST_MODE = os.getenv("QUEST_MODE", "all").strip().lower()
+if QUEST_MODE not in VALID_QUEST_MODES:
+    QUEST_MODE = "all"
+
+QUEST_MODE_LABELS = {
+    "all": "TẤT CẢ NHIỆM VỤ",
+    "orbs": "TẤT CẢ NHIỆM VỤ ORB",
+    "orb_700": "CHỈ NHIỆM VỤ 700 ORB",
+    "orb_200": "CHỈ NHIỆM VỤ 200 ORB",
+}
+
 # Giãn các lần enroll để giảm khả năng bị rate-limit.
 ENROLL_DELAY_MIN = max(0.0, float(os.getenv("ENROLL_DELAY_MIN", "4")))
 ENROLL_DELAY_MAX = max(ENROLL_DELAY_MIN, float(os.getenv("ENROLL_DELAY_MAX", "7")))
@@ -343,6 +360,67 @@ def get_enrolled_at(quest: dict) -> Optional[str]:
     return _get(get_user_status(quest), "enrolledAt", "enrolled_at")
 
 
+def get_orb_reward_amount(quest: dict):
+    """Return (has_orb, base_orb, premium_orb) from Quest reward config."""
+    cfg = quest.get("config", {}) or {}
+    rewards_cfg = _get(cfg, "rewards_config", "rewardsConfig") or {}
+    rewards = _get(rewards_cfg, "rewards") or []
+
+    has_orb = False
+    base = 0
+    premium = 0
+    for reward in rewards:
+        if not isinstance(reward, dict):
+            continue
+        rtype = _get(reward, "type")
+        orb = _get(reward, "orb_quantity", "orbQuantity") or 0
+        premium_orb = _get(reward, "premium_orb_quantity", "premiumOrbQuantity") or 0
+        try:
+            orb = int(orb)
+        except Exception:
+            orb = 0
+        try:
+            premium_orb = int(premium_orb)
+        except Exception:
+            premium_orb = 0
+
+        # Discord Quest Orb reward is commonly type 4. The quantity checks make
+        # this tolerant if the schema/type changes but still exposes orb fields.
+        if rtype == 4 or orb > 0 or premium_orb > 0:
+            has_orb = True
+            base += orb
+            premium += premium_orb
+
+    return has_orb, base, premium
+
+
+def quest_matches_mode(quest: dict) -> bool:
+    """Whether this Quest is allowed by the selected Telegram/Render mode."""
+    if QUEST_MODE == "all":
+        return True
+
+    has_orb, base, premium = get_orb_reward_amount(quest)
+    if not has_orb:
+        return False
+    if QUEST_MODE == "orbs":
+        return True
+
+    target = 700 if QUEST_MODE == "orb_700" else 200
+    # Match either the normal or premium reward tier so the filter remains useful
+    # for accounts where Discord exposes a different Orb tier.
+    return base == target or premium == target
+
+
+def orb_text(quest: dict) -> str:
+    has_orb, base, premium = get_orb_reward_amount(quest)
+    if not has_orb:
+        return ""
+    if base and premium and premium != base:
+        return f" | Orb: {base} (premium {premium})"
+    amount = base or premium
+    return f" | Orb: {amount}" if amount else " | Orb"
+
+
 # ── Core logic ─────────────────────────────────────────────────────────────────
 class QuestAutocompleter:
     def __init__(self, api: DiscordAPI):
@@ -462,7 +540,12 @@ class QuestAutocompleter:
         unaccepted = [
             q
             for q in quests
-            if not is_enrolled(q) and not is_completed(q) and is_completable(q)
+            if (
+                not is_enrolled(q)
+                and not is_completed(q)
+                and is_completable(q)
+                and quest_matches_mode(q)
+            )
         ]
         if not unaccepted:
             return quests
@@ -731,6 +814,7 @@ class QuestAutocompleter:
             f"Enroll delay: {ENROLL_DELAY_MIN:.0f}-{ENROLL_DELAY_MAX:.0f}s",
             "info",
         )
+        log(f"Chế độ Quest: {Colors.BOLD}{QUEST_MODE_LABELS[QUEST_MODE]}{Colors.RESET}", "ok")
         log("429 mode: DEFER/SKIP (không sleep dài làm kẹt cả process)", "ok")
         log("=" * 60, "info")
 
@@ -753,9 +837,11 @@ class QuestAutocompleter:
                 enrolled_count = sum(1 for q in quests if is_enrolled(q))
                 completed_count = sum(1 for q in quests if is_completed(q))
                 completable_count = sum(1 for q in quests if is_completable(q))
+                selected_count = sum(1 for q in quests if is_completable(q) and quest_matches_mode(q))
                 log(
                     f"Tổng: {total} quest | Enrolled: {enrolled_count} | "
-                    f"Completed: {completed_count} | Completable: {completable_count}",
+                    f"Completed: {completed_count} | Completable: {completable_count} | "
+                    f"Khớp chế độ: {selected_count}",
                     "info",
                 )
 
@@ -773,7 +859,8 @@ class QuestAutocompleter:
                         status = f"{Colors.YELLOW}▶{Colors.RESET}"
                     else:
                         status = f"{Colors.DIM}○{Colors.RESET}"
-                    log(f"  {status} {name} [{task}]", "info")
+                    chosen = "🎯" if quest_matches_mode(q) else "·"
+                    log(f"  {chosen} {status} {name} [{task}]{orb_text(q)}", "info")
 
                 quests = self.auto_accept(quests)
 
@@ -782,7 +869,12 @@ class QuestAutocompleter:
                 cooling = []
                 for q in quests:
                     qid = str(q.get("id", ""))
-                    if not (is_enrolled(q) and not is_completed(q) and is_completable(q)):
+                    if not (
+                        is_enrolled(q)
+                        and not is_completed(q)
+                        and is_completable(q)
+                        and quest_matches_mode(q)
+                    ):
                         continue
                     if qid in self.completed_ids:
                         continue

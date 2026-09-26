@@ -16,6 +16,10 @@ services:
         sync: false
       - key: AUTO_START
         value: "true"
+      # Chế độ mặc định sau khi Render restart/redeploy:
+      # all | orbs | orb_700 | orb_200
+      - key: QUEST_MODE
+        value: "all"
       # Tắt auto claim mặc định vì Discord thường yêu cầu CAPTCHA khi nhận Orb.
       - key: AUTO_CLAIM_ORBS
         value: "false"

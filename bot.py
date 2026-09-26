@@ -25,6 +25,17 @@ AUTO_START = os.getenv("AUTO_START", "true").strip().lower() in {"1", "true", "y
 AUTO_CLAIM_ORBS = os.getenv("AUTO_CLAIM_ORBS", "false").strip().lower() in {"1", "true", "yes", "on"}
 CLAIM_CHECK_INTERVAL = max(30, int(os.getenv("CLAIM_CHECK_INTERVAL", "60")))
 
+VALID_QUEST_MODES = {"all", "orbs", "orb_700", "orb_200"}
+QUEST_MODE_LABELS = {
+    "all": "🌐 Tất cả nhiệm vụ",
+    "orbs": "💎 Tất cả nhiệm vụ Orb",
+    "orb_700": "💎 Chỉ nhiệm vụ 700 Orb",
+    "orb_200": "💎 Chỉ nhiệm vụ 200 Orb",
+}
+quest_mode = os.getenv("QUEST_MODE", "all").strip().lower()
+if quest_mode not in VALID_QUEST_MODES:
+    quest_mode = "all"
+
 DISCORD_API_BASE = os.getenv("DISCORD_API_BASE", "https://discord.com/api/v9").rstrip("/")
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}" if TELEGRAM_BOT_TOKEN else ""
 ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
@@ -103,10 +114,11 @@ def send_message(chat_id, text: str, keyboard=False):
                     {"text": "⏹ Dừng", "callback_data": "stop"},
                 ],
                 [
-                    {"text": "💎 Nhận Orb", "callback_data": "claim"},
+                    {"text": "🎯 Chọn nhiệm vụ", "callback_data": "mode_menu"},
                     {"text": "📊 Trạng thái", "callback_data": "status"},
                 ],
                 [
+                    {"text": "💎 Nhận Orb", "callback_data": "claim"},
                     {"text": "📜 Log", "callback_data": "logs"},
                 ],
             ]
@@ -119,6 +131,46 @@ def answer_callback(callback_id, text=""):
         "callback_query_id": callback_id,
         "text": text[:180],
     })
+
+
+def quest_mode_label(mode=None):
+    value = mode or quest_mode
+    return QUEST_MODE_LABELS.get(value, QUEST_MODE_LABELS["all"])
+
+
+def send_mode_menu(chat_id, prefix=""):
+    text = (prefix + "\n\n" if prefix else "") + (
+        "🎯 CHỌN LOẠI NHIỆM VỤ\n\n"
+        f"Hiện tại: {quest_mode_label()}\n\n"
+        "• 700 Orb: chỉ nhận/làm Quest có mốc 700 Orb\n"
+        "• 200 Orb: chỉ nhận/làm Quest có mốc 200 Orb\n"
+        "• Tất cả Orb: mọi Quest có thưởng Orb\n"
+        "• Tất cả: mọi Quest mà main.py hỗ trợ"
+    )
+    def mark(mode, label):
+        return ("✅ " if quest_mode == mode else "") + label
+
+    payload = {
+        "chat_id": chat_id,
+        "text": text[:4000],
+        "disable_web_page_preview": True,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {"text": mark("orb_700", "💎 Chỉ 700 Orb"), "callback_data": "mode_orb_700"},
+                    {"text": mark("orb_200", "💎 Chỉ 200 Orb"), "callback_data": "mode_orb_200"},
+                ],
+                [
+                    {"text": mark("orbs", "💎 Tất cả Orb"), "callback_data": "mode_orbs"},
+                    {"text": mark("all", "🌐 Tất cả"), "callback_data": "mode_all"},
+                ],
+                [
+                    {"text": "↩️ Menu chính", "callback_data": "menu"},
+                ],
+            ]
+        },
+    }
+    return tg_call("sendMessage", payload)
 
 
 def authorized(user_id) -> bool:
@@ -550,6 +602,7 @@ def start_quest():
             # main.py reads DISCORD_TOKEN from this inherited environment.
             # No token is placed in argv, GitHub, Telegram, or process stdin.
             env["DISCORD_TOKEN"] = DISCORD_TOKEN
+            env["QUEST_MODE"] = quest_mode
             proc = subprocess.Popen(
                 [sys.executable, "-u", str(QUEST_SCRIPT)],
                 cwd=str(BASE_DIR),
@@ -563,8 +616,8 @@ def start_quest():
             quest_process = proc
 
             threading.Thread(target=reader_worker, args=(proc,), daemon=True).start()
-            add_log(f"Đã khởi động Quest process PID={proc.pid}")
-            return True, "Đã khởi động Quest."
+            add_log(f"Đã khởi động Quest process PID={proc.pid} | mode={quest_mode}")
+            return True, f"Đã khởi động Quest – {quest_mode_label()}."
         except Exception as exc:
             quest_process = None
             add_log(f"Không thể chạy Quest: {type(exc).__name__}: {exc}")
@@ -605,6 +658,7 @@ def status_text():
         f"Quest: {state}\n"
         f"Render service uptime: {h}h {m}m {s}s\n"
         f"Auto start: {'BẬT' if AUTO_START else 'TẮT'}\n"
+        f"Chế độ làm: {quest_mode_label()}\n"
         f"Auto nhận Orb: {'BẬT' if AUTO_CLAIM_ORBS else 'TẮT'}\n"
         f"Orb: {last_claim_summary}\n"
         f"main.py: {'OK' if QUEST_SCRIPT.exists() else 'THIẾU'}"
@@ -631,6 +685,34 @@ def manual_claim_worker(chat_id):
     send_message(chat_id, "💎 " + result.get("message", "Đã kiểm tra Orb."), keyboard=True)
 
 
+def change_mode_worker(chat_id, new_mode):
+    global quest_mode
+    if new_mode not in VALID_QUEST_MODES:
+        send_mode_menu(chat_id, "⚠️ Chế độ không hợp lệ.")
+        return
+
+    old_mode = quest_mode
+    if new_mode == old_mode:
+        send_mode_menu(chat_id, "ℹ️ Chế độ này đang được sử dụng rồi.")
+        return
+
+    was_running = process_running()
+    quest_mode = new_mode
+    add_log(f"Đổi QUEST_MODE: {old_mode} -> {new_mode}")
+
+    if was_running:
+        stop_quest()
+        # reader thread may need a brief moment to finish cleaning up.
+        time.sleep(0.8)
+        ok, msg = start_quest()
+        if ok:
+            send_mode_menu(chat_id, f"✅ Đã đổi sang {quest_mode_label()} và khởi động lại Quest process.")
+        else:
+            send_mode_menu(chat_id, f"⚠️ Đã đổi sang {quest_mode_label()}, nhưng khởi động lại thất bại: {msg}")
+    else:
+        send_mode_menu(chat_id, f"✅ Đã chọn {quest_mode_label()}. Bấm ▶️ Chạy để bắt đầu.")
+
+
 def handle_action(chat_id, user_id, action, callback_id=None):
     if action == "id":
         send_message(chat_id, f"Telegram User ID của bạn: {user_id}")
@@ -650,13 +732,27 @@ def handle_action(chat_id, user_id, action, callback_id=None):
         show_menu(chat_id, ("✅ " if ok else "ℹ️ ") + msg)
     elif action == "status":
         show_menu(chat_id)
+    elif action == "mode_menu":
+        send_mode_menu(chat_id)
+    elif action in {"mode_all", "mode_orbs", "mode_orb_700", "mode_orb_200"}:
+        mode_map = {
+            "mode_all": "all",
+            "mode_orbs": "orbs",
+            "mode_orb_700": "orb_700",
+            "mode_orb_200": "orb_200",
+        }
+        threading.Thread(
+            target=change_mode_worker,
+            args=(chat_id, mode_map[action]),
+            daemon=True,
+        ).start()
     elif action == "logs":
         send_message(chat_id, logs_text(), keyboard=True)
     elif action == "claim":
         send_message(chat_id, "💎 Đang kiểm tra các Quest Orb đã hoàn thành...", keyboard=False)
         threading.Thread(target=manual_claim_worker, args=(chat_id,), daemon=True).start()
     else:
-        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /claim /logs /id")
+        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /mode /orb700 /orb200 /orbs /all /claim /logs /id")
 
     if callback_id:
         answer_callback(callback_id, "Đã xử lý")
@@ -708,8 +804,12 @@ def polling_worker():
                         "/quest": "run",
                         "/stop": "stop",
                         "/status": "status",
+                        "/mode": "mode_menu",
+                        "/orb700": "mode_orb_700",
+                        "/orb200": "mode_orb_200",
+                        "/orbs": "mode_orbs",
+                        "/all": "mode_all",
                         "/claim": "claim",
-                        "/orbs": "claim",
                         "/orb": "claim",
                         "/logs": "logs",
                         "/log": "logs",
@@ -762,6 +862,7 @@ def health():
         "service": "discord-quest-controller",
         "quest_running": process_running(),
         "auto_claim_orbs": AUTO_CLAIM_ORBS,
+        "quest_mode": quest_mode,
         "uptime_seconds": int(time.time() - started_at),
     }), 200
 
