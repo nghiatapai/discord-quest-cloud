@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import base64
+import json
+import logging
 import os
 import re
 import sys
@@ -19,17 +22,33 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID", "").strip()
 AUTO_START = os.getenv("AUTO_START", "true").strip().lower() in {"1", "true", "yes", "on"}
+AUTO_CLAIM_ORBS = os.getenv("AUTO_CLAIM_ORBS", "false").strip().lower() in {"1", "true", "yes", "on"}
+CLAIM_CHECK_INTERVAL = max(30, int(os.getenv("CLAIM_CHECK_INTERVAL", "60")))
 
+DISCORD_API_BASE = os.getenv("DISCORD_API_BASE", "https://discord.com/api/v9").rstrip("/")
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}" if TELEGRAM_BOT_TOKEN else ""
 ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 
 app = Flask(__name__)
+
+
+class _HideHealthRequests(logging.Filter):
+    """Hide noisy Render/UptimeRobot GET /health access lines only."""
+    def filter(self, record):
+        return "GET /health " not in record.getMessage()
+
+
+logging.getLogger("werkzeug").addFilter(_HideHealthRequests())
 started_at = time.time()
 quest_process = None
 quest_lock = threading.RLock()
-logs = deque(maxlen=250)
+claim_lock = threading.Lock()
+logs = deque(maxlen=300)
 last_update_id = None
 shutdown_event = threading.Event()
+claim_notice_cache = {}
+last_claim_summary = "Chưa kiểm tra"
+client_build_cache = None
 
 
 def now_text():
@@ -38,7 +57,6 @@ def now_text():
 
 def clean_line(text: str) -> str:
     text = ANSI_RE.sub("", text or "").rstrip()
-    # Defense-in-depth: never allow the configured Discord token into Telegram/log output.
     if DISCORD_TOKEN:
         text = text.replace(DISCORD_TOKEN, "[REDACTED_DISCORD_TOKEN]")
     if TELEGRAM_BOT_TOKEN:
@@ -85,7 +103,10 @@ def send_message(chat_id, text: str, keyboard=False):
                     {"text": "⏹ Dừng", "callback_data": "stop"},
                 ],
                 [
+                    {"text": "💎 Nhận Orb", "callback_data": "claim"},
                     {"text": "📊 Trạng thái", "callback_data": "status"},
+                ],
+                [
                     {"text": "📜 Log", "callback_data": "logs"},
                 ],
             ]
@@ -110,12 +131,390 @@ def process_running() -> bool:
         return quest_process is not None and quest_process.poll() is None
 
 
+def _g(obj, *keys, default=None):
+    if not isinstance(obj, dict):
+        return default
+    for key in keys:
+        if key in obj:
+            return obj[key]
+    return default
+
+
+def quest_name(quest: dict) -> str:
+    cfg = _g(quest, "config", default={}) or {}
+    messages = _g(cfg, "messages", default={}) or {}
+    app_info = _g(cfg, "application", default={}) or {}
+    return str(
+        _g(messages, "quest_name", "questName")
+        or _g(app_info, "name")
+        or _g(cfg, "name")
+        or _g(quest, "id")
+        or "Quest"
+    )
+
+
+def orb_reward_amount(quest: dict):
+    cfg = _g(quest, "config", default={}) or {}
+    rewards_cfg = _g(cfg, "rewards_config", "rewardsConfig", default={}) or {}
+    rewards = _g(rewards_cfg, "rewards", default=[]) or []
+    base = 0
+    premium = 0
+    has_orb = False
+    for reward in rewards:
+        if not isinstance(reward, dict):
+            continue
+        rtype = _g(reward, "type")
+        orb = _g(reward, "orb_quantity", "orbQuantity", default=0) or 0
+        porb = _g(reward, "premium_orb_quantity", "premiumOrbQuantity", default=0) or 0
+        try:
+            orb = int(orb)
+        except Exception:
+            orb = 0
+        try:
+            porb = int(porb)
+        except Exception:
+            porb = 0
+        if rtype == 4 or orb > 0 or porb > 0:
+            has_orb = True
+            base += orb
+            premium += porb
+    return has_orb, base, premium
+
+
+def quest_completed_unclaimed(quest: dict) -> bool:
+    st = _g(quest, "user_status", "userStatus", default={}) or {}
+    completed = _g(st, "completed_at", "completedAt")
+    claimed = _g(st, "claimed_at", "claimedAt")
+    return bool(completed) and not bool(claimed)
+
+
+def fetch_discord_build_number():
+    global client_build_cache
+    if client_build_cache:
+        return client_build_cache
+
+    override = os.getenv("DISCORD_CLIENT_BUILD_NUMBER", "").strip()
+    if override.isdigit():
+        client_build_cache = int(override)
+        return client_build_cache
+
+    browser_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+    )
+    try:
+        page = requests.get("https://discord.com/app", headers={"User-Agent": browser_ua}, timeout=15)
+        page.raise_for_status()
+        assets = re.findall(r'src=["\']([^"\']+\.js)["\']', page.text)
+        for asset in reversed(assets[-12:]):
+            if asset.startswith("/"):
+                asset_url = "https://discord.com" + asset
+            elif asset.startswith("http"):
+                asset_url = asset
+            else:
+                asset_url = "https://discord.com/" + asset.lstrip("/")
+            try:
+                js = requests.get(asset_url, headers={"User-Agent": browser_ua}, timeout=12).text
+            except Exception:
+                continue
+            patterns = [
+                r'Build Number:\s*(\d{5,})',
+                r'buildNumber["\']?\s*[:,=]\s*["\']?(\d{5,})',
+                r'["\']buildNumber["\']\s*,\s*["\']?(\d{5,})',
+            ]
+            for pattern in patterns:
+                m = re.search(pattern, js)
+                if m:
+                    client_build_cache = int(m.group(1))
+                    add_log(f"Discord client build: {client_build_cache}")
+                    return client_build_cache
+    except Exception as exc:
+        add_log(f"Không lấy được Discord client build: {type(exc).__name__}")
+    return None
+
+
+def discord_headers():
+    # Keep token only in the Authorization header; never log this dict.
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "discord/1.0.9213 Chrome/138.0.7204.243 Electron/37.6.0 Safari/537.36"
+    )
+    headers = {
+        "Authorization": DISCORD_TOKEN,
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "User-Agent": ua,
+        "X-Discord-Locale": "en-US",
+        "X-Discord-Timezone": "Asia/Ho_Chi_Minh",
+        "Origin": "https://discord.com",
+        "Referer": "https://discord.com/quests",
+    }
+
+    build_number = fetch_discord_build_number()
+    if build_number:
+        super_props = {
+            "os": "Windows",
+            "browser": "Discord Client",
+            "release_channel": "stable",
+            "client_version": "1.0.9213",
+            "os_version": "10.0.19045",
+            "os_arch": "x64",
+            "app_arch": "x64",
+            "system_locale": "en-US",
+            "browser_user_agent": ua,
+            "browser_version": "37.6.0",
+            "client_build_number": build_number,
+            "native_build_number": 0,
+            "client_event_source": None,
+            "has_client_mods": False,
+        }
+        headers["X-Super-Properties"] = base64.b64encode(
+            json.dumps(super_props, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+
+    return headers
+
+
+def discord_request(method: str, path: str, payload=None, timeout=25):
+    url = f"{DISCORD_API_BASE}{path}"
+    headers = discord_headers()
+    try:
+        r = requests.request(method, url, headers=headers, json=payload, timeout=timeout)
+    except Exception as exc:
+        return None, None, f"{type(exc).__name__}: {exc}"
+
+    body = None
+    if r.content:
+        try:
+            body = r.json()
+        except Exception:
+            body = None
+    return r, body, None
+
+
+def fetch_current_quests():
+    if not DISCORD_TOKEN:
+        return None, "Thiếu DISCORD_TOKEN"
+
+    r, body, err = discord_request("GET", "/quests/@me")
+    if err:
+        return None, err
+    if r is None:
+        return None, "Không có phản hồi từ Discord"
+    if r.status_code != 200:
+        msg = ""
+        if isinstance(body, dict):
+            msg = str(_g(body, "message", default=""))
+        return None, f"HTTP {r.status_code}{(': ' + msg) if msg else ''}"
+
+    if isinstance(body, dict):
+        quests = _g(body, "quests", default=[])
+    elif isinstance(body, list):
+        quests = body
+    else:
+        quests = []
+    return quests or [], None
+
+
+def _captcha_required(body) -> bool:
+    if not isinstance(body, dict):
+        return False
+    if any(k in body for k in ("captcha_key", "captcha_sitekey", "captcha_rqtoken", "captcha_rqdata")):
+        return True
+    try:
+        return "captcha" in json.dumps(body).lower()
+    except Exception:
+        return False
+
+
+def claim_single_orb_quest(quest: dict):
+    qid = str(_g(quest, "id") or "")
+    if not qid:
+        return "error", "Quest không có ID", None
+
+    traffic = _g(quest, "traffic_metadata_sealed", "trafficMetadataSealed")
+    cfg = _g(quest, "config", default={}) or {}
+    rewards_cfg = _g(cfg, "rewards_config", "rewardsConfig", default={}) or {}
+    platforms = _g(rewards_cfg, "platforms", default=[]) or []
+    platform = 0
+    if platforms:
+        try:
+            platform = int(platforms[0])
+        except Exception:
+            platform = 0
+
+    payload = {
+        "platform": platform,
+        "location": 11,
+        "is_targeted": False,
+        "metadata_sealed": None,
+        "traffic_metadata_sealed": traffic,
+    }
+
+    r, body, err = discord_request("POST", f"/quests/{qid}/claim-reward", payload)
+    if err:
+        return "error", err, body
+    if r is None:
+        return "error", "Không có phản hồi", body
+
+    if r.status_code == 429:
+        retry_after = 1.5
+        if isinstance(body, dict):
+            try:
+                retry_after = float(_g(body, "retry_after", default=retry_after))
+            except Exception:
+                pass
+        retry_after = min(max(retry_after, 0.5), 15.0)
+        time.sleep(retry_after)
+        r, body, err = discord_request("POST", f"/quests/{qid}/claim-reward", payload)
+        if err:
+            return "error", err, body
+        if r is None:
+            return "error", "Không có phản hồi sau retry", body
+
+    if r.status_code in (200, 201, 204):
+        return "claimed", "OK", body
+
+    if _captcha_required(body):
+        return "captcha", "Discord yêu cầu CAPTCHA", body
+
+    msg = ""
+    if isinstance(body, dict):
+        msg = str(_g(body, "message", default=""))
+        errors = _g(body, "errors")
+        if errors and not msg:
+            msg = str(errors)
+    return "error", f"HTTP {r.status_code}{(': ' + msg) if msg else ''}", body
+
+
+def claimed_orb_amount_from_status(quest: dict):
+    st = _g(quest, "user_status", "userStatus", default={}) or {}
+    val = _g(st, "orb_quantity_claimed", "orbQuantityClaimed")
+    try:
+        return int(val) if val is not None else None
+    except Exception:
+        return None
+
+
+def notify_claim_once(key: str, text: str):
+    previous = claim_notice_cache.get(key)
+    if previous == text:
+        return
+    claim_notice_cache[key] = text
+    if TELEGRAM_USER_ID:
+        send_message(TELEGRAM_USER_ID, text, keyboard=True)
+
+
+def claim_orbs_once(notify=True):
+    global last_claim_summary
+
+    if not AUTO_CLAIM_ORBS and notify:
+        last_claim_summary = "Auto claim đang tắt"
+        return {"claimed": 0, "captcha": 0, "errors": 0, "found": 0, "message": last_claim_summary}
+
+    if not claim_lock.acquire(blocking=False):
+        return {"claimed": 0, "captcha": 0, "errors": 0, "found": 0, "message": "Đang có lượt claim khác chạy"}
+
+    try:
+        quests, err = fetch_current_quests()
+        if err:
+            last_claim_summary = f"Lỗi kiểm tra Orb: {err}"
+            add_log(last_claim_summary)
+            return {"claimed": 0, "captcha": 0, "errors": 1, "found": 0, "message": last_claim_summary}
+
+        candidates = []
+        for q in quests:
+            if not isinstance(q, dict) or not quest_completed_unclaimed(q):
+                continue
+            has_orb, base_orb, premium_orb = orb_reward_amount(q)
+            if has_orb:
+                candidates.append((q, base_orb, premium_orb))
+
+        if not candidates:
+            last_claim_summary = "Không có Quest Orb đã hoàn thành đang chờ nhận"
+            return {"claimed": 0, "captcha": 0, "errors": 0, "found": 0, "message": last_claim_summary}
+
+        claimed = 0
+        captcha = 0
+        errors = 0
+
+        for q, base_orb, premium_orb in candidates:
+            qid = str(_g(q, "id") or "")
+            name = quest_name(q)
+            result, detail, body = claim_single_orb_quest(q)
+
+            if result == "claimed":
+                claimed += 1
+                # Re-fetch once to get Discord's actual orb_quantity_claimed when available.
+                amount = None
+                time.sleep(0.8)
+                refreshed, _ = fetch_current_quests()
+                if refreshed:
+                    for rq in refreshed:
+                        if str(_g(rq, "id") or "") == qid:
+                            amount = claimed_orb_amount_from_status(rq)
+                            break
+                if amount is None:
+                    amount = base_orb or None
+
+                amount_text = f" +{amount} Orb" if amount else ""
+                msg = f"✅ Đã tự nhận thưởng Orb: {name}{amount_text}"
+                add_log(msg)
+                if notify:
+                    notify_claim_once(f"claimed:{qid}", msg)
+
+            elif result == "captcha":
+                captcha += 1
+                msg = (
+                    f"⚠️ {name}: Discord yêu cầu CAPTCHA khi nhận Orb. "
+                    "Bot sẽ không vượt CAPTCHA; bạn cần mở Discord và bấm Claim Reward thủ công."
+                )
+                add_log(msg)
+                if notify:
+                    notify_claim_once(f"captcha:{qid}", msg)
+
+            else:
+                errors += 1
+                add_log(f"Auto claim Orb lỗi [{name}]: {detail}")
+
+            time.sleep(1.0)
+
+        last_claim_summary = (
+            f"Orb claim: {claimed} thành công, {captcha} CAPTCHA, {errors} lỗi "
+            f"/ {len(candidates)} Quest chờ nhận"
+        )
+        return {
+            "claimed": claimed,
+            "captcha": captcha,
+            "errors": errors,
+            "found": len(candidates),
+            "message": last_claim_summary,
+        }
+    finally:
+        claim_lock.release()
+
+
+def delayed_claim_after_completion():
+    time.sleep(4)
+    claim_orbs_once(notify=True)
+
+
 def reader_worker(proc: subprocess.Popen):
     global quest_process
     try:
         if proc.stdout is not None:
             for line in proc.stdout:
-                add_log(line)
+                clean = clean_line(line)
+                add_log(clean)
+                low = clean.lower()
+                # main.py in "Hoàn thành: ..." only after Discord confirms completion.
+                if "hoàn thành:" in low or "hoan thanh:" in low:
+                    if TELEGRAM_USER_ID:
+                        # Remove terminal decoration already stripped by clean_line.
+                        send_message(TELEGRAM_USER_ID, f"✅ Quest vừa hoàn thành\n\n{clean}", keyboard=True)
+                    if AUTO_CLAIM_ORBS:
+                        threading.Thread(target=delayed_claim_after_completion, daemon=True).start()
     except Exception as exc:
         add_log(f"Lỗi đọc log Quest: {type(exc).__name__}: {exc}")
     finally:
@@ -140,7 +539,6 @@ def start_quest():
             return False, "Không tìm thấy main.py. Hãy đặt main.py gốc của repo vào cùng thư mục bot.py."
         if not DISCORD_TOKEN:
             return False, "Render chưa có biến DISCORD_TOKEN."
-        # If a .token file somehow gets committed, do not silently use it.
         token_file = BASE_DIR / ".token"
         if token_file.exists():
             return False, "Phát hiện file .token. Hãy xóa file này khỏi repo và dùng DISCORD_TOKEN trên Render."
@@ -149,10 +547,13 @@ def start_quest():
         env["PYTHONUNBUFFERED"] = "1"
 
         try:
+            # main.py reads DISCORD_TOKEN from this inherited environment.
+            # No token is placed in argv, GitHub, Telegram, or process stdin.
+            env["DISCORD_TOKEN"] = DISCORD_TOKEN
             proc = subprocess.Popen(
                 [sys.executable, "-u", str(QUEST_SCRIPT)],
                 cwd=str(BASE_DIR),
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -160,13 +561,6 @@ def start_quest():
                 env=env,
             )
             quest_process = proc
-
-            # main.py gốc sẽ hỏi token qua input() nếu không có argv/.token.
-            # Gửi token qua stdin: token không xuất hiện trong command line và không được ghi ra file.
-            if proc.stdin is not None:
-                proc.stdin.write(DISCORD_TOKEN + "\n")
-                proc.stdin.flush()
-                proc.stdin.close()
 
             threading.Thread(target=reader_worker, args=(proc,), daemon=True).start()
             add_log(f"Đã khởi động Quest process PID={proc.pid}")
@@ -211,6 +605,8 @@ def status_text():
         f"Quest: {state}\n"
         f"Render service uptime: {h}h {m}m {s}s\n"
         f"Auto start: {'BẬT' if AUTO_START else 'TẮT'}\n"
+        f"Auto nhận Orb: {'BẬT' if AUTO_CLAIM_ORBS else 'TẮT'}\n"
+        f"Orb: {last_claim_summary}\n"
         f"main.py: {'OK' if QUEST_SCRIPT.exists() else 'THIẾU'}"
     )
 
@@ -228,6 +624,11 @@ def logs_text():
 def show_menu(chat_id, prefix=""):
     text = (prefix + "\n\n" if prefix else "") + status_text()
     send_message(chat_id, text, keyboard=True)
+
+
+def manual_claim_worker(chat_id):
+    result = claim_orbs_once(notify=True)
+    send_message(chat_id, "💎 " + result.get("message", "Đã kiểm tra Orb."), keyboard=True)
 
 
 def handle_action(chat_id, user_id, action, callback_id=None):
@@ -251,8 +652,11 @@ def handle_action(chat_id, user_id, action, callback_id=None):
         show_menu(chat_id)
     elif action == "logs":
         send_message(chat_id, logs_text(), keyboard=True)
+    elif action == "claim":
+        send_message(chat_id, "💎 Đang kiểm tra các Quest Orb đã hoàn thành...", keyboard=False)
+        threading.Thread(target=manual_claim_worker, args=(chat_id,), daemon=True).start()
     else:
-        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /logs /id")
+        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /claim /logs /id")
 
     if callback_id:
         answer_callback(callback_id, "Đã xử lý")
@@ -304,6 +708,9 @@ def polling_worker():
                         "/quest": "run",
                         "/stop": "stop",
                         "/status": "status",
+                        "/claim": "claim",
+                        "/orbs": "claim",
+                        "/orb": "claim",
                         "/logs": "logs",
                         "/log": "logs",
                         "/id": "id",
@@ -328,6 +735,21 @@ def polling_worker():
             time.sleep(5)
 
 
+def auto_claim_worker():
+    if not AUTO_CLAIM_ORBS:
+        add_log("AUTO_CLAIM_ORBS đang tắt.")
+        return
+    add_log(f"Auto claim Orb đã bật; kiểm tra mỗi {CLAIM_CHECK_INTERVAL}s.")
+    # Let main.py and Flask start first.
+    shutdown_event.wait(12)
+    while not shutdown_event.is_set():
+        try:
+            claim_orbs_once(notify=True)
+        except Exception as exc:
+            add_log(f"Auto claim worker lỗi: {type(exc).__name__}: {exc}")
+        shutdown_event.wait(CLAIM_CHECK_INTERVAL)
+
+
 @app.get("/")
 def root():
     return "OK", 200
@@ -335,11 +757,11 @@ def root():
 
 @app.get("/health")
 def health():
-    # Public endpoint for Render/UptimeRobot. Never expose tokens or private logs here.
     return jsonify({
         "ok": True,
         "service": "discord-quest-controller",
         "quest_running": process_running(),
+        "auto_claim_orbs": AUTO_CLAIM_ORBS,
         "uptime_seconds": int(time.time() - started_at),
     }), 200
 
@@ -354,6 +776,7 @@ def shutdown_handler(signum, frame):
 
 def launch_background_threads():
     threading.Thread(target=polling_worker, daemon=True).start()
+    threading.Thread(target=auto_claim_worker, daemon=True).start()
 
     if AUTO_START:
         def delayed_start():
