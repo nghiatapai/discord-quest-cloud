@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: discord-quest-telegram
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_USER_ID
+        sync: false
+      - key: AUTO_START
+        value: "true"
+      - key: PYTHONUNBUFFERED
+        value: "1"

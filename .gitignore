@@ -1,0 +1,17 @@
+# Secrets
+.env
+.env.*
+.token
+*.token
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

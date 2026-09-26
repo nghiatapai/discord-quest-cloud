@@ -1,0 +1,3 @@
+Hãy copy đúng file main.py của repo Discord-Quest-Auto-Completer mà bạn đã chạy thành công trên PC vào thư mục này trước khi upload lên GitHub.
+
+KHÔNG copy file .token.
