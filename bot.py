@@ -6,7 +6,7 @@ Tính năng:
 - /quests: xem tiến độ quest (có nút Làm mới)
 - Watcher: báo quest mới, quest sắp hết hạn, nhắc nhận thưởng mỗi sáng
 - Tự chạy lại main.py khi crash (backoff 30s / 60s / 300s)
-- Báo khi Discord token hết hạn; gửi token mới thẳng qua Telegram (/token ...)
+- Khi Discord trả 429 thì bot nghỉ và thử lại thưa, không gọi dồn dập
 """
 import base64
 import json
@@ -48,7 +48,7 @@ def env_int(name, default, minimum=None):
 
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()  # có thể đổi lúc chạy qua /token
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID", "").strip()
 
 AUTO_START = env_bool("AUTO_START", True)
@@ -63,10 +63,6 @@ REMIND_HOUR = env_int("REMIND_HOUR", 9)  # giờ VN; -1 = tắt
 # Tự chạy lại main.py khi crash
 AUTO_RESTART = env_bool("AUTO_RESTART", True)
 RESTART_BACKOFFS = [30, 60, 300]
-
-# (Tuỳ chọn) lưu token mới vào Environment của Render để sống qua restart
-RENDER_API_KEY = os.getenv("RENDER_API_KEY", "").strip()
-RENDER_SERVICE_ID = os.getenv("RENDER_SERVICE_ID", "").strip()
 
 VALID_QUEST_MODES = {"all", "orbs", "orb_700", "orb_200"}
 QUEST_MODE_LABELS = {
@@ -84,7 +80,6 @@ DISCORD_API_BASE = os.getenv("DISCORD_API_BASE", "https://discord.com/api/v9").r
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}" if TELEGRAM_BOT_TOKEN else ""
 
 ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
-TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{20,}")
 
 app = Flask(__name__)
 
@@ -103,7 +98,6 @@ started_at = time.time()
 quest_process = None
 quest_lock = threading.RLock()
 claim_lock = threading.Lock()
-token_lock = threading.Lock()
 logs = deque(maxlen=300)
 last_update_id = None
 shutdown_event = threading.Event()
@@ -112,9 +106,7 @@ last_claim_summary = "Chưa kiểm tra"
 client_build_cache = None
 
 # Token
-token_state = "ok" if DISCORD_TOKEN else "missing"  # ok | invalid | missing
 KNOWN_TOKENS = {DISCORD_TOKEN} if DISCORD_TOKEN else set()
-last_account_id = None
 
 # Restart / watcher state
 intentional_stop = set()
@@ -124,6 +116,8 @@ seen_quest_ids = None
 notice_keys = set()
 last_remind_date = None
 _quest_cache = {"t": 0.0, "data": None}
+discord_block_until = 0.0  # thời điểm Discord hết chặn tạm thời (do 429)
+MIN_BLOCK_SECONDS = 300
 
 
 def now_text():
@@ -137,8 +131,6 @@ def clean_line(text: str) -> str:
             text = text.replace(tok, "[REDACTED_DISCORD_TOKEN]")
     if TELEGRAM_BOT_TOKEN:
         text = text.replace(TELEGRAM_BOT_TOKEN, "[REDACTED_TELEGRAM_TOKEN]")
-    if RENDER_API_KEY:
-        text = text.replace(RENDER_API_KEY, "[REDACTED_RENDER_KEY]")
     return text
 
 
@@ -185,7 +177,6 @@ def main_keyboard():
                 {"text": "💎 Nhận Orb", "callback_data": "claim"},
             ],
             [
-                {"text": "🔑 Đổi token", "callback_data": "token_help"},
                 {"text": "📜 Log", "callback_data": "logs"},
             ],
         ]
@@ -598,51 +589,50 @@ def discord_request(method: str, path: str, payload=None, timeout=25, token=None
             body = r.json()
         except Exception:
             body = None
+    if r.status_code == 429:
+        note_rate_limit(r, body, path)
     return r, body, None
 
 
-def check_token(token, retries=3):
-    """Trả về ('valid', user_dict) | ('invalid', None) | ('unknown', lý do).
+def blocked_seconds():
+    return max(0.0, discord_block_until - time.time())
 
-    Khi Discord trả 429 (rate limit) thì chờ rồi thử lại tối đa `retries` lần.
-    """
-    r = body = None
-    for attempt in range(retries + 1):
-        r, body, err = discord_request("GET", "/users/@me", token=token)
-        if err:
-            return "unknown", err
-        if r is None:
-            return "unknown", "Không có phản hồi từ Discord"
-        if r.status_code == 429 and attempt < retries:
-            wait = 3.0
-            try:
-                raw = _g(body, "retry_after", default=None) or r.headers.get("Retry-After") or 3
-                wait = float(raw)
-            except Exception:
-                wait = 3.0
-            wait = min(max(wait, 1.0), 20.0)
-            add_log(f"check_token bị 429, chờ {wait:.0f}s rồi thử lại ({attempt + 1}/{retries})")
-            time.sleep(wait)
-            continue
-        break
-    if r.status_code == 200 and isinstance(body, dict):
-        return "valid", body
-    if r.status_code == 401:
-        return "invalid", None
-    return "unknown", f"HTTP {r.status_code}"
+
+def note_rate_limit(r, body, path):
+    """Ghi nhận 429: đặt thời gian nghỉ để bot không gọi dồn dập vào Discord."""
+    global discord_block_until
+    try:
+        retry = float(_g(body, "retry_after", default=None) or r.headers.get("Retry-After") or 0)
+    except Exception:
+        retry = 0.0
+    if path.startswith("/users/@me") or path.startswith("/quests/@me"):
+        wait = min(max(retry, MIN_BLOCK_SECONDS), 3600)
+        discord_block_until = max(discord_block_until, time.time() + wait)
+    if isinstance(body, dict):
+        snippet = str(_g(body, "message", default=""))[:100]
+        is_global = _g(body, "global", default="?")
+    else:
+        snippet = (r.text or "")[:100].replace("\n", " ")
+        is_global = "?"
+    add_log(
+        f"Discord 429 {path}: retry_after={retry:.0f}s global={is_global} "
+        f"cloudflare={'có' if r.headers.get('cf-ray') else 'không'} msg={snippet}"
+    )
 
 
 def fetch_current_quests():
     if not DISCORD_TOKEN:
         return None, "Chưa có Discord token"
+    left = blocked_seconds()
+    if left > 0:
+        return None, f"Discord đang giới hạn (còn ~{int(left // 60) + 1} phút)"
     r, body, err = discord_request("GET", "/quests/@me")
     if err:
         return None, err
     if r is None:
         return None, "Không có phản hồi từ Discord"
     if r.status_code == 401:
-        on_token_invalid("API quests trả về 401")
-        return None, "Token hết hạn (HTTP 401)"
+        return None, "Discord từ chối token (HTTP 401), hãy cập nhật DISCORD_TOKEN trên Render"
     if r.status_code != 200:
         msg = ""
         if isinstance(body, dict):
@@ -666,142 +656,6 @@ def get_quests_cached(ttl=10):
     _quest_cache["t"] = now
     _quest_cache["data"] = result
     return result
-
-
-# ---------------------------------------------------------------- Token
-
-TOKEN_HELP = (
-    "🔑 ĐỔI DISCORD TOKEN\n\n"
-    "Gửi token mới cho bot theo 1 trong 2 cách:\n"
-    "• /token <token>\n"
-    "• hoặc dán thẳng token vào chat\n"
-    "• /token force <token>: bỏ qua bước kiểm tra, dùng khi Discord đang báo 429\n\n"
-    "Bot sẽ xoá tin nhắn chứa token ngay, kiểm tra token với Discord, "
-    "rồi tự khởi động lại Quest bằng token mới."
-)
-
-
-def on_token_invalid(reason=""):
-    global token_state
-    with token_lock:
-        if token_state == "invalid":
-            return
-        token_state = "invalid"
-    add_log(f"Token Discord không hợp lệ: {reason}")
-    try:
-        stop_quest()
-    except Exception:
-        pass
-    notify(
-        "🔑 Discord token đã hết hạn hoặc không hợp lệ.\n"
-        "Quest đã được dừng.\n\n"
-        "Gửi token mới bằng: /token <token>\n"
-        "(hoặc dán thẳng token vào chat, bot sẽ tự xoá tin nhắn).",
-        keyboard=False,
-    )
-
-
-def persist_token_to_render(token):
-    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
-        return None, "token chỉ lưu trong bộ nhớ (chưa cấu hình RENDER_API_KEY / RENDER_SERVICE_ID)"
-    try:
-        r = requests.put(
-            f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars/DISCORD_TOKEN",
-            headers={
-                "Authorization": f"Bearer {RENDER_API_KEY}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json={"value": token},
-            timeout=20,
-        )
-        if r.status_code in (200, 201):
-            return True, "đã lưu vào Environment của Render"
-        return False, f"lưu vào Render thất bại (HTTP {r.status_code})"
-    except Exception as exc:
-        return False, f"lưu vào Render thất bại ({type(exc).__name__})"
-
-
-def set_token_worker(chat_id, token, force=False):
-    global DISCORD_TOKEN, token_state, last_account_id, seen_quest_ids
-    if force:
-        status, info = "unknown", "bỏ qua kiểm tra (force)"
-    else:
-        status, info = check_token(token)
-    if status == "invalid":
-        send_message(chat_id, "❌ Token không hợp lệ (Discord trả 401). Kiểm tra lại rồi gửi lại.", keyboard=True)
-        return
-    unverified = False
-    if status == "unknown":
-        # Token cũ còn ổn (chưa crash lần nào) và không ép -> giữ nguyên.
-        if token_state == "ok" and restart_failures == 0 and not force:
-            send_message(
-                chat_id,
-                f"⚠️ Chưa kiểm tra được token mới ({info}). Token hiện tại vẫn đang hoạt động nên bot giữ nguyên. "
-                "Thử gửi lại sau ít phút.",
-                keyboard=True,
-            )
-            return
-        # Token cũ đã hỏng/chưa có: vẫn nhận token mới dù chưa xác minh được.
-        unverified = True
-        info = {}
-
-    username = "chưa xác minh" if unverified else str(_g(info, "username", default="?"))
-    account_id = str(_g(info, "id", default=""))
-
-    with token_lock:
-        DISCORD_TOKEN = token
-        KNOWN_TOKENS.add(token)
-        token_state = "ok"
-    if last_account_id and account_id and account_id != last_account_id:
-        seen_quest_ids = None  # tài khoản khác -> lập lại mốc quest
-    last_account_id = account_id or last_account_id
-    _quest_cache["data"] = None
-    claim_notice_cache.clear()
-    add_log(f"Đã đổi Discord token (tài khoản: {username})")
-
-    persisted, persist_msg = persist_token_to_render(token)
-
-    stop_quest()
-    time.sleep(0.8)
-    ok, msg = start_quest()
-
-    if unverified:
-        first_line = (
-            "⚠️ Discord đang giới hạn tốc độ nên chưa xác minh được token. "
-            "Bot vẫn dùng token này; nếu sai, bot sẽ báo lại."
-        )
-    else:
-        first_line = f"✅ Token hợp lệ (tài khoản: {username})."
-    lines = [
-        first_line,
-        ("✅ " if ok else "⚠️ ") + msg,
-        ("💾 " if persisted else "ℹ️ ") + persist_msg + ".",
-    ]
-    if persisted is None:
-        lines.append("Nếu Render restart, bot sẽ quay về token cũ trong Environment và báo lại để bạn gửi token mới.")
-    send_message(chat_id, "\n".join(lines), keyboard=True)
-
-
-def handle_token_message(chat_id, user_id, message_id, token, force=False):
-    if not authorized(user_id):
-        send_message(chat_id, "⛔ Bạn không có quyền điều khiển bot này.")
-        return
-    deleted = tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id}) is not None
-    note = "" if deleted else "\n⚠️ Bot không xoá được tin nhắn chứa token, hãy tự xoá nó khỏi chat."
-    send_message(chat_id, "🔑 Đang kiểm tra token..." + note)
-    threading.Thread(target=set_token_worker, args=(chat_id, token, force), daemon=True).start()
-
-
-def extract_token(text: str, from_command=False):
-    text = (text or "").strip()
-    if from_command:
-        arg = text.strip().strip("\"'`")
-        if len(arg) >= 30 and not any(ch.isspace() for ch in arg):
-            return arg
-        return None
-    m = TOKEN_RE.search(text)
-    return m.group(0) if m else None
 
 
 # ---------------------------------------------------------------- Claim Orb
@@ -988,6 +842,10 @@ def _delayed_restart(delay, gen):
         return
     if gen != restart_gen or process_running():
         return
+    left = blocked_seconds()
+    if left > 0:
+        threading.Thread(target=_delayed_restart, args=(int(left) + 15, gen), daemon=True).start()
+        return
     ok, msg = start_quest(reset=False)
     add_log(f"AUTO_RESTART: {msg}")
     if not ok:
@@ -996,13 +854,19 @@ def _delayed_restart(delay, gen):
 
 def schedule_restart(code, runtime):
     global restart_failures
-    if token_state != "ok":
-        return
 
-    # Nếu lỗi do token thì báo token, không chạy lại vô ích.
-    status, _ = check_token(DISCORD_TOKEN)
-    if status == "invalid":
-        on_token_invalid(f"main.py thoát (exit={code}) và token bị từ chối")
+    left = blocked_seconds()
+    if left > 0:
+        # Discord đang 429: chờ hết thời gian nghỉ rồi thử lại,
+        # không tính vào số lần lỗi và không gọi dồn dập.
+        delay = int(min(max(left, 60), 3600)) + 15
+        notify_once(
+            f"blocked:{int(time.time() // 1800)}",
+            "⏳ Discord đang giới hạn tốc độ (429), nhiều khả năng đang chặn IP của Render tạm thời. "
+            f"Token chưa chắc sai. Bot sẽ nghỉ và thử chạy lại sau ~{delay // 60 + 1} phút.\n"
+            "Muốn dừng hẳn thì bấm ⏹ Dừng.",
+        )
+        threading.Thread(target=_delayed_restart, args=(delay, restart_gen), daemon=True).start()
         return
 
     if not AUTO_RESTART:
@@ -1030,13 +894,15 @@ def schedule_restart(code, runtime):
 
 
 def reader_worker(proc: subprocess.Popen, started):
-    global quest_process
+    global quest_process, discord_block_until
     try:
         if proc.stdout is not None:
             for line in proc.stdout:
                 clean = clean_line(line)
                 add_log(clean)
                 low = clean.lower()
+                if "status 429" in low or "-> 429" in low:
+                    discord_block_until = max(discord_block_until, time.time() + MIN_BLOCK_SECONDS)
                 # main.py in "Hoàn thành: ..." chỉ khi Discord xác nhận hoàn thành.
                 if "hoàn thành:" in low or "hoan thanh:" in low:
                     notify(f"✅ Quest vừa hoàn thành\n\n{clean}")
@@ -1076,10 +942,8 @@ def start_quest(reset=True):
             return False, "Quest đang chạy rồi."
         if not QUEST_SCRIPT.exists():
             return False, "Không tìm thấy main.py. Hãy đặt main.py gốc của repo vào cùng thư mục bot.py."
-        if not DISCORD_TOKEN or token_state == "missing":
-            return False, "Chưa có Discord token. Gửi /token <token> cho bot."
-        if token_state == "invalid":
-            return False, "Discord token đã hết hạn. Gửi /token <token mới> cho bot."
+        if not DISCORD_TOKEN:
+            return False, "Chưa có DISCORD_TOKEN. Hãy đặt biến này trong Render → Environment."
         token_file = BASE_DIR / ".token"
         if token_file.exists():
             return False, "Phát hiện file .token. Hãy xóa file này khỏi repo và dùng DISCORD_TOKEN trên Render."
@@ -1144,9 +1008,6 @@ def stop_quest():
 
 def watch_once():
     global seen_quest_ids, last_remind_date
-    if token_state != "ok":
-        return
-
     quests, err = fetch_current_quests()
     if err:
         add_log(f"Watcher: {err}")
@@ -1211,15 +1072,9 @@ def status_text():
     uptime = int(time.time() - started_at)
     h, rem = divmod(uptime, 3600)
     m, s = divmod(rem, 60)
-    token_label = {
-        "ok": "✅ hợp lệ",
-        "invalid": "❌ hết hạn (gửi /token <token mới>)",
-        "missing": "⚠️ chưa có (gửi /token <token>)",
-    }.get(token_state, token_state)
     return (
         "🤖 Discord Quest Controller\n\n"
         f"Quest: {state}\n"
-        f"Token Discord: {token_label}\n"
         f"Render service uptime: {h}h {m}m {s}s\n"
         f"Auto start: {'BẬT' if AUTO_START else 'TẮT'}\n"
         f"Tự chạy lại khi crash: {'BẬT' if AUTO_RESTART else 'TẮT'}\n"
@@ -1301,8 +1156,6 @@ def handle_action(chat_id, user_id, action, callback_id=None, message_id=None):
         show_menu(chat_id)
     elif action == "quests":
         threading.Thread(target=send_quests, args=(chat_id, message_id), daemon=True).start()
-    elif action == "token_help":
-        send_message(chat_id, TOKEN_HELP)
     elif action == "mode_menu":
         send_mode_menu(chat_id)
     elif action in {"mode_all", "mode_orbs", "mode_orb_700", "mode_orb_200"}:
@@ -1325,7 +1178,7 @@ def handle_action(chat_id, user_id, action, callback_id=None, message_id=None):
     else:
         show_menu(
             chat_id,
-            "Lệnh: /run /stop /status /quests /token /mode /orb700 /orb200 /orbs /all /claim /logs /id",
+            "Lệnh: /run /stop /status /quests /mode /orb700 /orb200 /orbs /all /claim /logs /id",
         )
 
     if callback_id:
@@ -1365,29 +1218,6 @@ def handle_text_message(message):
         return
 
     first = text.split()[0].lower().split("@")[0] if text else ""
-
-    # /token <token>
-    if first == "/token":
-        rest = text[len(text.split()[0]):].strip()
-        force = False
-        if rest.lower().startswith("force"):
-            force = True
-            rest = rest[5:].strip()
-        token = extract_token(rest, from_command=True)
-        if token:
-            handle_token_message(chat_id, user_id, message_id, token, force=force)
-        elif authorized(user_id):
-            send_message(chat_id, TOKEN_HELP)
-        else:
-            send_message(chat_id, "⛔ Bạn không có quyền điều khiển bot này.")
-        return
-
-    # Dán thẳng token (không có lệnh)
-    if not first.startswith("/"):
-        token = extract_token(text)
-        if token:
-            handle_token_message(chat_id, user_id, message_id, token)
-            return
 
     handle_action(chat_id, user_id, COMMAND_ACTIONS.get(first, "menu"))
 
@@ -1452,8 +1282,7 @@ def auto_claim_worker():
     shutdown_event.wait(12)
     while not shutdown_event.is_set():
         try:
-            if token_state == "ok":
-                claim_orbs_once(notify_user=True)
+            claim_orbs_once(notify_user=True)
         except Exception as exc:
             add_log(f"Auto claim worker lỗi: {type(exc).__name__}: {exc}")
         shutdown_event.wait(CLAIM_CHECK_INTERVAL)
@@ -1472,7 +1301,6 @@ def health():
         "ok": True,
         "service": "discord-quest-controller",
         "quest_running": process_running(),
-        "token_state": token_state,
         "auto_claim_orbs": AUTO_CLAIM_ORBS,
         "quest_mode": quest_mode,
         "uptime_seconds": int(time.time() - started_at),
@@ -1493,18 +1321,11 @@ def launch_background_threads():
     threading.Thread(target=watcher_worker, daemon=True).start()
 
     def delayed_start():
-        global last_account_id
         time.sleep(3)
         if not DISCORD_TOKEN:
             add_log("Chưa có DISCORD_TOKEN.")
-            notify("⚠️ Bot đã khởi động nhưng chưa có Discord token. Gửi /token <token> để bắt đầu.", keyboard=False)
+            notify("⚠️ Bot đã khởi động nhưng chưa có DISCORD_TOKEN. Hãy đặt biến này trong Render → Environment.", keyboard=False)
             return
-        status, info = check_token(DISCORD_TOKEN)
-        if status == "invalid":
-            on_token_invalid("token trong Environment không hợp lệ")
-            return
-        if status == "valid":
-            last_account_id = str(_g(info, "id", default="")) or None
         if AUTO_START:
             ok, msg = start_quest()
             add_log(f"AUTO_START: {msg}")
@@ -1521,7 +1342,7 @@ if __name__ == "__main__":
     if not TELEGRAM_USER_ID:
         add_log("CẢNH BÁO: TELEGRAM_USER_ID chưa được cấu hình. Chỉ /id có thể dùng.")
     if not DISCORD_TOKEN:
-        add_log("CẢNH BÁO: DISCORD_TOKEN chưa được cấu hình (có thể gửi qua Telegram bằng /token).")
+        add_log("CẢNH BÁO: DISCORD_TOKEN chưa được cấu hình.")
 
     launch_background_threads()
 
