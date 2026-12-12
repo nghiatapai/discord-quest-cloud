@@ -601,13 +601,30 @@ def discord_request(method: str, path: str, payload=None, timeout=25, token=None
     return r, body, None
 
 
-def check_token(token):
-    """Trả về ('valid', user_dict) | ('invalid', None) | ('unknown', lý do)."""
-    r, body, err = discord_request("GET", "/users/@me", token=token)
-    if err:
-        return "unknown", err
-    if r is None:
-        return "unknown", "Không có phản hồi từ Discord"
+def check_token(token, retries=3):
+    """Trả về ('valid', user_dict) | ('invalid', None) | ('unknown', lý do).
+
+    Khi Discord trả 429 (rate limit) thì chờ rồi thử lại tối đa `retries` lần.
+    """
+    r = body = None
+    for attempt in range(retries + 1):
+        r, body, err = discord_request("GET", "/users/@me", token=token)
+        if err:
+            return "unknown", err
+        if r is None:
+            return "unknown", "Không có phản hồi từ Discord"
+        if r.status_code == 429 and attempt < retries:
+            wait = 3.0
+            try:
+                raw = _g(body, "retry_after", default=None) or r.headers.get("Retry-After") or 3
+                wait = float(raw)
+            except Exception:
+                wait = 3.0
+            wait = min(max(wait, 1.0), 20.0)
+            add_log(f"check_token bị 429, chờ {wait:.0f}s rồi thử lại ({attempt + 1}/{retries})")
+            time.sleep(wait)
+            continue
+        break
     if r.status_code == 200 and isinstance(body, dict):
         return "valid", body
     if r.status_code == 401:
