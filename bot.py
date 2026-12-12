@@ -674,7 +674,8 @@ TOKEN_HELP = (
     "🔑 ĐỔI DISCORD TOKEN\n\n"
     "Gửi token mới cho bot theo 1 trong 2 cách:\n"
     "• /token <token>\n"
-    "• hoặc dán thẳng token vào chat\n\n"
+    "• hoặc dán thẳng token vào chat\n"
+    "• /token force <token>: bỏ qua bước kiểm tra, dùng khi Discord đang báo 429\n\n"
     "Bot sẽ xoá tin nhắn chứa token ngay, kiểm tra token với Discord, "
     "rồi tự khởi động lại Quest bằng token mới."
 )
@@ -721,15 +722,19 @@ def persist_token_to_render(token):
         return False, f"lưu vào Render thất bại ({type(exc).__name__})"
 
 
-def set_token_worker(chat_id, token):
+def set_token_worker(chat_id, token, force=False):
     global DISCORD_TOKEN, token_state, last_account_id, seen_quest_ids
-    status, info = check_token(token)
+    if force:
+        status, info = "unknown", "bỏ qua kiểm tra (force)"
+    else:
+        status, info = check_token(token)
     if status == "invalid":
         send_message(chat_id, "❌ Token không hợp lệ (Discord trả 401). Kiểm tra lại rồi gửi lại.", keyboard=True)
         return
     unverified = False
     if status == "unknown":
-        if token_state == "ok":
+        # Token cũ còn ổn (chưa crash lần nào) và không ép -> giữ nguyên.
+        if token_state == "ok" and restart_failures == 0 and not force:
             send_message(
                 chat_id,
                 f"⚠️ Chưa kiểm tra được token mới ({info}). Token hiện tại vẫn đang hoạt động nên bot giữ nguyên. "
@@ -778,14 +783,14 @@ def set_token_worker(chat_id, token):
     send_message(chat_id, "\n".join(lines), keyboard=True)
 
 
-def handle_token_message(chat_id, user_id, message_id, token):
+def handle_token_message(chat_id, user_id, message_id, token, force=False):
     if not authorized(user_id):
         send_message(chat_id, "⛔ Bạn không có quyền điều khiển bot này.")
         return
     deleted = tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id}) is not None
     note = "" if deleted else "\n⚠️ Bot không xoá được tin nhắn chứa token, hãy tự xoá nó khỏi chat."
     send_message(chat_id, "🔑 Đang kiểm tra token..." + note)
-    threading.Thread(target=set_token_worker, args=(chat_id, token), daemon=True).start()
+    threading.Thread(target=set_token_worker, args=(chat_id, token, force), daemon=True).start()
 
 
 def extract_token(text: str, from_command=False):
@@ -1364,9 +1369,13 @@ def handle_text_message(message):
     # /token <token>
     if first == "/token":
         rest = text[len(text.split()[0]):].strip()
+        force = False
+        if rest.lower().startswith("force"):
+            force = True
+            rest = rest[5:].strip()
         token = extract_token(rest, from_command=True)
         if token:
-            handle_token_message(chat_id, user_id, message_id, token)
+            handle_token_message(chat_id, user_id, message_id, token, force=force)
         elif authorized(user_id):
             send_message(chat_id, TOKEN_HELP)
         else:
