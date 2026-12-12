@@ -727,11 +727,21 @@ def set_token_worker(chat_id, token):
     if status == "invalid":
         send_message(chat_id, "❌ Token không hợp lệ (Discord trả 401). Kiểm tra lại rồi gửi lại.", keyboard=True)
         return
+    unverified = False
     if status == "unknown":
-        send_message(chat_id, f"⚠️ Chưa kiểm tra được token ({info}). Thử gửi lại sau ít phút.", keyboard=True)
-        return
+        if token_state == "ok":
+            send_message(
+                chat_id,
+                f"⚠️ Chưa kiểm tra được token mới ({info}). Token hiện tại vẫn đang hoạt động nên bot giữ nguyên. "
+                "Thử gửi lại sau ít phút.",
+                keyboard=True,
+            )
+            return
+        # Token cũ đã hỏng/chưa có: vẫn nhận token mới dù chưa xác minh được.
+        unverified = True
+        info = {}
 
-    username = str(_g(info, "username", default="?"))
+    username = "chưa xác minh" if unverified else str(_g(info, "username", default="?"))
     account_id = str(_g(info, "id", default=""))
 
     with token_lock:
@@ -751,8 +761,15 @@ def set_token_worker(chat_id, token):
     time.sleep(0.8)
     ok, msg = start_quest()
 
+    if unverified:
+        first_line = (
+            "⚠️ Discord đang giới hạn tốc độ nên chưa xác minh được token. "
+            "Bot vẫn dùng token này; nếu sai, bot sẽ báo lại."
+        )
+    else:
+        first_line = f"✅ Token hợp lệ (tài khoản: {username})."
     lines = [
-        f"✅ Token hợp lệ (tài khoản: {username}).",
+        first_line,
         ("✅ " if ok else "⚠️ ") + msg,
         ("💾 " if persisted else "ℹ️ ") + persist_msg + ".",
     ]
