@@ -10,7 +10,6 @@ import signal
 import threading
 import subprocess
 from collections import deque
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import requests
@@ -25,12 +24,6 @@ TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID", "").strip()
 AUTO_START = os.getenv("AUTO_START", "true").strip().lower() in {"1", "true", "yes", "on"}
 AUTO_CLAIM_ORBS = os.getenv("AUTO_CLAIM_ORBS", "false").strip().lower() in {"1", "true", "yes", "on"}
 CLAIM_CHECK_INTERVAL = max(30, int(os.getenv("CLAIM_CHECK_INTERVAL", "60")))
-
-# (Tuỳ chọn) để bot ghi token mới vào Environment của Render
-RENDER_API_KEY = os.getenv("RENDER_API_KEY", "").strip()
-RENDER_SERVICE_ID = os.getenv("RENDER_SERVICE_ID", "").strip()
-VN_TZ = timezone(timedelta(hours=7))
-TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{20,}")
 
 VALID_QUEST_MODES = {"all", "orbs", "orb_700", "orb_200"}
 QUEST_MODE_LABELS = {
@@ -67,9 +60,6 @@ shutdown_event = threading.Event()
 claim_notice_cache = {}
 last_claim_summary = "Chưa kiểm tra"
 client_build_cache = None
-KNOWN_TOKENS = set()
-_quest_view = {"t": 0.0, "text": None}
-QUESTS_MIN_INTERVAL = 45  # giây: bấm Tiến độ dồn dập thì dùng lại kết quả cũ, không gọi Discord
 
 
 def now_text():
@@ -78,13 +68,10 @@ def now_text():
 
 def clean_line(text: str) -> str:
     text = ANSI_RE.sub("", text or "").rstrip()
-    for tok in {DISCORD_TOKEN, *KNOWN_TOKENS}:
-        if tok:
-            text = text.replace(tok, "[REDACTED_DISCORD_TOKEN]")
+    if DISCORD_TOKEN:
+        text = text.replace(DISCORD_TOKEN, "[REDACTED_DISCORD_TOKEN]")
     if TELEGRAM_BOT_TOKEN:
         text = text.replace(TELEGRAM_BOT_TOKEN, "[REDACTED_TELEGRAM_TOKEN]")
-    if RENDER_API_KEY:
-        text = text.replace(RENDER_API_KEY, "[REDACTED_RENDER_KEY]")
     return text
 
 
@@ -127,15 +114,11 @@ def send_message(chat_id, text: str, keyboard=False):
                     {"text": "⏹ Dừng", "callback_data": "stop"},
                 ],
                 [
-                    {"text": "📈 Tiến độ", "callback_data": "quests"},
+                    {"text": "🎯 Chọn nhiệm vụ", "callback_data": "mode_menu"},
                     {"text": "📊 Trạng thái", "callback_data": "status"},
                 ],
                 [
-                    {"text": "🎯 Chọn nhiệm vụ", "callback_data": "mode_menu"},
                     {"text": "💎 Nhận Orb", "callback_data": "claim"},
-                ],
-                [
-                    {"text": "🔑 Đổi token", "callback_data": "token_help"},
                     {"text": "📜 Log", "callback_data": "logs"},
                 ],
             ]
@@ -148,18 +131,6 @@ def answer_callback(callback_id, text=""):
         "callback_query_id": callback_id,
         "text": text[:180],
     })
-
-
-def edit_message(chat_id, message_id, text: str, markup=None):
-    payload = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": text[:4000],
-        "disable_web_page_preview": True,
-    }
-    if markup:
-        payload["reply_markup"] = markup
-    return tg_call("editMessageText", payload)
 
 
 def quest_mode_label(mode=None):
@@ -581,243 +552,6 @@ def delayed_claim_after_completion():
     claim_orbs_once(notify=True)
 
 
-# ======================================================================
-# TÍNH NĂNG 1: XEM TIẾN ĐỘ QUEST (chỉ gọi Discord khi bạn bấm, tối đa 1 lần / 45s)
-# ======================================================================
-
-def _to_int(value, default=0):
-    try:
-        return int(value)
-    except Exception:
-        return default
-
-
-def _status(quest: dict) -> dict:
-    return _g(quest, "user_status", "userStatus", default={}) or {}
-
-
-def quest_progress(quest: dict):
-    """(đã_làm, mục_tiêu) theo đơn vị của Discord (thường là giây)."""
-    cfg = _g(quest, "config", default={}) or {}
-    tc = _g(cfg, "task_config_v2", "taskConfigV2", "task_config", "taskConfig", default={}) or {}
-    tasks = _g(tc, "tasks", default={}) or {}
-    prog = _g(_status(quest), "progress", default={}) or {}
-    for task_type, task in tasks.items():
-        target = _to_int(_g(task, "target"))
-        done = _to_int(_g(_g(prog, task_type, default={}) or {}, "value"))
-        return done, target
-    return 0, 0
-
-
-def seconds_until_expiry(quest: dict):
-    cfg = _g(quest, "config", default={}) or {}
-    raw = _g(cfg, "expires_at", "expiresAt")
-    if not raw:
-        return None
-    try:
-        text = re.sub(r"\.\d+", "", str(raw)).replace("Z", "+00:00")
-        exp = datetime.fromisoformat(text)
-        if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-        return (exp - datetime.now(timezone.utc)).total_seconds()
-    except Exception:
-        return None
-
-
-def human_left(secs):
-    if secs is None:
-        return ""
-    if secs <= 0:
-        return "đã hết hạn"
-    days, rem = divmod(int(secs), 86400)
-    hours, rem = divmod(rem, 3600)
-    if days:
-        return f"còn {days}d{hours}h"
-    if hours:
-        return f"còn {hours}h{rem // 60:02d}m"
-    return f"còn {rem // 60}m"
-
-
-def fmt_secs(value):
-    minutes, seconds = divmod(max(int(value), 0), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{seconds:02d}s"
-
-
-def progress_bar(done, target, width=10):
-    ratio = 0 if target <= 0 else min(done / target, 1)
-    filled = round(ratio * width)
-    return "█" * filled + "░" * (width - filled), int(ratio * 100)
-
-
-def build_quests_text(quests):
-    quests = [q for q in (quests or []) if isinstance(q, dict)]
-    if not quests:
-        return "📭 Hiện không có quest nào."
-
-    rows = []
-    for q in quests:
-        st = _status(q)
-        done, target = quest_progress(q)
-        bar, pct = progress_bar(done, target)
-
-        if _g(st, "claimed_at", "claimedAt"):
-            icon, order = "🎁", 3
-        elif _g(st, "completed_at", "completedAt"):
-            icon, order = "✅", 0
-            bar, pct = progress_bar(1, 1)
-        elif _g(st, "enrolled_at", "enrolledAt"):
-            icon, order = "⏳", 1
-        else:
-            icon, order = "🆕", 2
-
-        extras = []
-        has_orb, base_orb, _ = orb_reward_amount(q)
-        if has_orb and base_orb:
-            extras.append(f"💎{base_orb}")
-        if icon == "⏳" and target:
-            extras.append(f"ETA {fmt_secs(target - done)}")
-        left = human_left(seconds_until_expiry(q))
-        if left and icon != "🎁":
-            extras.append(left)
-
-        amount = f"({fmt_secs(done)}/{fmt_secs(target)})" if target else ""
-        line = f"{icon} {quest_name(q)}\n   {bar} {pct}% {amount}"
-        if extras:
-            line += "\n   " + " | ".join(extras)
-        rows.append((order, line))
-
-    rows.sort(key=lambda x: x[0])
-    return "\n\n".join(r[1] for r in rows)
-
-
-def get_quests_text():
-    """Gọi Discord tối đa 1 lần / QUESTS_MIN_INTERVAL giây; trong lúc đó dùng lại kết quả cũ."""
-    now = time.time()
-    cached = _quest_view["text"]
-    if cached is not None and now - _quest_view["t"] < QUESTS_MIN_INTERVAL:
-        return cached
-
-    quests, err = fetch_current_quests()
-    stamp = datetime.now(VN_TZ).strftime("%H:%M:%S")
-    if err:
-        body = f"⚠️ Không lấy được quest: {err}"
-    else:
-        body = build_quests_text(quests)
-    text = (
-        "📈 TIẾN ĐỘ QUEST\n"
-        "✅ chờ nhận  ⏳ đang làm  🆕 chưa nhận  🎁 đã nhận\n"
-        f"Cập nhật: {stamp}\n\n{body}"
-    )
-    if len(text) > 3900:
-        text = text[:3880] + "\n…(còn nữa)"
-    _quest_view["t"] = now
-    _quest_view["text"] = text
-    return text
-
-
-def quests_keyboard():
-    return {"inline_keyboard": [[
-        {"text": "🔄 Làm mới", "callback_data": "quests"},
-        {"text": "↩️ Menu", "callback_data": "menu"},
-    ]]}
-
-
-def send_quests(chat_id, message_id=None):
-    text = get_quests_text()
-    if message_id and edit_message(chat_id, message_id, text, quests_keyboard()) is not None:
-        return
-    tg_call("sendMessage", {
-        "chat_id": chat_id,
-        "text": text[:4000],
-        "disable_web_page_preview": True,
-        "reply_markup": quests_keyboard(),
-    })
-
-
-# ======================================================================
-# TÍNH NĂNG 2: ĐỔI DISCORD TOKEN QUA TELEGRAM (không gọi Discord để kiểm tra)
-# ======================================================================
-
-TOKEN_HELP = (
-    "🔑 ĐỔI DISCORD TOKEN\n\n"
-    "Gửi token mới cho bot theo 1 trong 2 cách:\n"
-    "• /token <token>\n"
-    "• hoặc dán thẳng token vào chat\n\n"
-    "Bot sẽ xoá tin nhắn chứa token, đổi token, ghi sang Render (nếu đã cấu hình) "
-    "rồi chạy lại Quest. Bot KHÔNG gọi Discord để kiểm tra token; xem 📜 Log để biết token còn dùng được không."
-)
-
-
-def persist_token_to_render(token):
-    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
-        return None, "token chỉ lưu trong bộ nhớ (chưa cấu hình RENDER_API_KEY / RENDER_SERVICE_ID)"
-    try:
-        r = requests.put(
-            f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars/DISCORD_TOKEN",
-            headers={
-                "Authorization": f"Bearer {RENDER_API_KEY}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json={"value": token},
-            timeout=20,
-        )
-        if r.status_code in (200, 201):
-            return True, "đã lưu vào Environment của Render"
-        return False, f"lưu vào Render thất bại (HTTP {r.status_code})"
-    except Exception as exc:
-        return False, f"lưu vào Render thất bại ({type(exc).__name__})"
-
-
-def set_token_worker(chat_id, token):
-    global DISCORD_TOKEN
-    if DISCORD_TOKEN:
-        KNOWN_TOKENS.add(DISCORD_TOKEN)
-    DISCORD_TOKEN = token
-    KNOWN_TOKENS.add(token)
-    _quest_view["text"] = None
-    claim_notice_cache.clear()
-    add_log("Đã đổi Discord token")
-
-    persisted, persist_msg = persist_token_to_render(token)
-
-    stop_quest()
-    time.sleep(0.8)
-    ok, msg = start_quest()
-
-    lines = [
-        "✅ Đã nhận token mới (chưa kiểm tra với Discord).",
-        ("✅ " if ok else "⚠️ ") + msg,
-        ("💾 " if persisted else "ℹ️ ") + persist_msg + ".",
-        "Xem 📜 Log sau ít phút để biết token có dùng được không.",
-    ]
-    if persisted is None:
-        lines.append("Nếu Render restart, bot sẽ quay về token cũ trong Environment.")
-    send_message(chat_id, "\n".join(lines), keyboard=True)
-
-
-def handle_token_message(chat_id, user_id, message_id, token):
-    if not authorized(user_id):
-        send_message(chat_id, "⛔ Bạn không có quyền điều khiển bot này.")
-        return
-    deleted = tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id}) is not None
-    note = "" if deleted else "\n⚠️ Bot không xoá được tin nhắn chứa token, hãy tự xoá nó khỏi chat."
-    send_message(chat_id, "🔑 Đã nhận token, đang áp dụng..." + note)
-    threading.Thread(target=set_token_worker, args=(chat_id, token), daemon=True).start()
-
-
-def extract_token(text: str, from_command=False):
-    text = (text or "").strip()
-    if from_command:
-        arg = text.strip().strip("\"'`")
-        if len(arg) >= 30 and not any(ch.isspace() for ch in arg):
-            return arg
-        return None
-    m = TOKEN_RE.search(text)
-    return m.group(0) if m else None
-
-
 def reader_worker(proc: subprocess.Popen):
     global quest_process
     try:
@@ -979,7 +713,7 @@ def change_mode_worker(chat_id, new_mode):
         send_mode_menu(chat_id, f"✅ Đã chọn {quest_mode_label()}. Bấm ▶️ Chạy để bắt đầu.")
 
 
-def handle_action(chat_id, user_id, action, callback_id=None, message_id=None):
+def handle_action(chat_id, user_id, action, callback_id=None):
     if action == "id":
         send_message(chat_id, f"Telegram User ID của bạn: {user_id}")
         return
@@ -998,10 +732,6 @@ def handle_action(chat_id, user_id, action, callback_id=None, message_id=None):
         show_menu(chat_id, ("✅ " if ok else "ℹ️ ") + msg)
     elif action == "status":
         show_menu(chat_id)
-    elif action == "quests":
-        threading.Thread(target=send_quests, args=(chat_id, message_id), daemon=True).start()
-    elif action == "token_help":
-        send_message(chat_id, TOKEN_HELP)
     elif action == "mode_menu":
         send_mode_menu(chat_id)
     elif action in {"mode_all", "mode_orbs", "mode_orb_700", "mode_orb_200"}:
@@ -1022,7 +752,7 @@ def handle_action(chat_id, user_id, action, callback_id=None, message_id=None):
         send_message(chat_id, "💎 Đang kiểm tra các Quest Orb đã hoàn thành...", keyboard=False)
         threading.Thread(target=manual_claim_worker, args=(chat_id,), daemon=True).start()
     else:
-        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /quests /token /mode /orb700 /orb200 /orbs /all /claim /logs /id")
+        show_menu(chat_id, "Lệnh hỗ trợ: /run /stop /status /mode /orb700 /orb200 /orbs /all /claim /logs /id")
 
     if callback_id:
         answer_callback(callback_id, "Đã xử lý")
@@ -1066,25 +796,7 @@ def polling_worker():
                     text = (message.get("text") or "").strip()
                     if not chat_id or not user_id:
                         continue
-                    cmd = text.split()[0].lower().split("@")[0] if text else ""
-                    message_id = message.get("message_id")
-
-                    if cmd == "/token":
-                        tok = extract_token(text[len(text.split()[0]):], from_command=True)
-                        if tok:
-                            handle_token_message(chat_id, user_id, message_id, tok)
-                        elif authorized(user_id):
-                            send_message(chat_id, TOKEN_HELP)
-                        else:
-                            send_message(chat_id, "⛔ Bạn không có quyền điều khiển bot này.")
-                        continue
-
-                    if not cmd.startswith("/"):
-                        tok = extract_token(text)
-                        if tok:
-                            handle_token_message(chat_id, user_id, message_id, tok)
-                            continue
-
+                    cmd = text.split()[0].lower() if text else ""
                     actions = {
                         "/start": "start",
                         "/menu": "menu",
@@ -1092,9 +804,6 @@ def polling_worker():
                         "/quest": "run",
                         "/stop": "stop",
                         "/status": "status",
-                        "/quests": "quests",
-                        "/progress": "quests",
-                        "/q": "quests",
                         "/mode": "mode_menu",
                         "/orb700": "mode_orb_700",
                         "/orb200": "mode_orb_200",
@@ -1115,10 +824,9 @@ def polling_worker():
                     user_id = cb.get("from", {}).get("id")
                     message = cb.get("message", {})
                     chat_id = message.get("chat", {}).get("id")
-                    message_id = message.get("message_id")
                     action = (cb.get("data") or "").strip().lower()
                     if chat_id and user_id:
-                        handle_action(chat_id, user_id, action, callback_id, message_id)
+                        handle_action(chat_id, user_id, action, callback_id)
 
         except requests.exceptions.ReadTimeout:
             continue
